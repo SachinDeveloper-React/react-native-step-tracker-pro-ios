@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.2] - 2026-12-11
 
 Found by reading every path against Apple's behaviour, the Android
 implementation and React Native's codegen scripts. Not yet built or run on a
@@ -219,6 +219,7 @@ counts steps on an iPhone. What differs from Android is in
   [docs/SERVER_VERIFICATION_IOS.md](docs/SERVER_VERIFICATION_IOS.md).
 - An example app.
 
+[1.1.2]: https://github.com/SachinDeveloper-React/react-native-step-tracker-pro-ios/releases/tag/v1.1.2
 [1.1.1]: https://github.com/SachinDeveloper-React/react-native-step-tracker-pro-ios/releases/tag/v1.1.1
 [1.1.0]: https://github.com/SachinDeveloper-React/react-native-step-tracker-pro-ios/releases/tag/v1.1.0
 [1.0.1]: https://github.com/SachinDeveloper-React/react-native-step-tracker-pro-ios/releases/tag/v1.0.1
