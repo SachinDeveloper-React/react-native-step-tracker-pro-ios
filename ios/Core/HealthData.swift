@@ -110,12 +110,13 @@ enum HealthSources {
         /// Health under `com.apple.health.<device>`; only this one is
         /// "This iPhone".
         var thisPhone: String? = nil
-        /// A `resetToday()` on this day: an iPhone's own samples count from
-        /// here. They are the count that was started over - left whole, they
-        /// would lead it by everything walked before the reset and be put
-        /// back on top of it. 0 when the day was not reset. Other sources -
-        /// a watch, an app - are not this phone's count and keep their day,
-        /// as on Android.
+        /// A `resetToday()` on this day: every iPhone's samples count from
+        /// here. This iPhone's are the count that was started over - left
+        /// whole, they would lead it by everything walked before the reset
+        /// and be put back on top of it. Another iPhone's on the same Apple
+        /// Account start over too: left whole, they would lead a count just
+        /// set to 0, and `auto` would show them. 0 when the day was not
+        /// reset. A watch or an app keeps its day, as on Android.
         var phoneFloorMs: Int64 = 0
     }
 

@@ -25,8 +25,10 @@ device: see the checks added to
 - **`resetToday()` did not reset the number shown.** The reset moved
   coverage to the call, so this iPhone's own samples in Apple Health from
   before it counted as "before coverage", and `auto` added them back: the
-  day read as before. Those samples now start over with the count, and a
-  reset no longer moves `coverageStartAt` - as on Android.
+  day read as before. Those samples now start over with the count - and
+  so do another iPhone's on the same Apple Account, which would otherwise
+  lead a count just set to 0 and be shown instead. A watch or an app keeps
+  its day, and a reset no longer moves `coverageStartAt` - as on Android.
 - **A change of time zone counted hours twice, or not at all.** Days are read
   back from the pedometer between two midnights of the zone the phone is in;
   after a flight east, today began before yesterday - settled in the old
