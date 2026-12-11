@@ -25,8 +25,12 @@ What differs, method by method and field by field, is in
 ## Requirements
 
 - iOS 15.1 or later.
-- React Native 0.77 or later, **New Architecture** (the default since 0.76).
-  Verified on 0.87.1.
+- React Native 0.80 or later, **New Architecture**. Verified on 0.87.1.
+  (0.77-0.79 generate codegen for every dependency whatever its platforms,
+  so they would also generate the Android package's spec on iOS - the same
+  `NativeStepTrackerProSpec` classes twice, and duplicate symbols at link.
+  From 0.80 codegen skips a library whose `react-native.config.js` turns
+  iOS off, as `react-native-step-tracker-pro` does.)
 - `react-native-step-tracker-pro` 2.11.0 or later - the release that looks
   for a registered native module instead of assuming Android.
 

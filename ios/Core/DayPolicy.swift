@@ -37,6 +37,59 @@ enum DayPolicy {
     }
 }
 
+/// A day's bounds that hold when the time zone changes.
+///
+/// This phone's count is read back from the pedometer's history by instant,
+/// so a day is the stretch between two midnights - of the zone the phone is
+/// in when the day is counted. In another zone those midnights fall
+/// elsewhere: next to a day settled before the move, the hours between its
+/// end and the new midnight were counted in two days (travelling east) or in
+/// none (west). Android has no such seam: it files each step under the date
+/// it was taken on.
+///
+/// So a change of zone keeps, for every day that had begun, the start it
+/// had; and a day ends where the next one starts. No instant is in two
+/// days, none in no day. Only this phone's own count uses it: Apple Health's
+/// sources are read by the calendar day, as Android reads Health Connect.
+enum DayBounds {
+    /// Starts are kept this many days back: past the pedometer's week.
+    static let keptDays = 9
+
+    /// Where [date] starts: where it was kept, else its midnight in
+    /// [clock]'s zone - and not before the day before it, when that was kept.
+    static func start(_ date: String, kept: [String: Int64], clock: DayClock) -> Int64 {
+        if let start = kept[date] { return start }
+        let midnight = clock.startOfDayMs(date)
+        guard let before = kept[clock.minusDays(date, 1)] else { return midnight }
+        return max(midnight, before)
+    }
+
+    /// Where [date] ends: where the next day starts.
+    static func end(_ date: String, kept: [String: Int64], clock: DayClock) -> Int64 {
+        max(start(date, kept: kept, clock: clock), start(clock.adding(1, to: date), kept: kept, clock: clock))
+    }
+
+    /// [kept], with the start of every day up to the one [now] falls in as
+    /// [old] - the clock of the zone being left - has them. A start already
+    /// kept stands.
+    static func keeping(_ kept: [String: Int64], old: DayClock, now: Int64) -> [String: Int64] {
+        var out = kept
+        let today = old.key(ms: now)
+        // Oldest first: a day's start leans on the day before it.
+        for back in stride(from: keptDays - 1, through: 0, by: -1) {
+            let date = old.minusDays(today, back)
+            if out[date] == nil { out[date] = start(date, kept: out, clock: old) }
+        }
+        return out
+    }
+
+    /// Without the starts of days too old to be counted again.
+    static func pruned(_ kept: [String: Int64], today: String, clock: DayClock) -> [String: Int64] {
+        let first = clock.minusDays(today, keptDays)
+        return kept.filter { $0.key >= first }
+    }
+}
+
 /// The Health app's way of not losing a walk: where the phone and a watch
 /// both counted, the larger of the two; where only one did, that one. Done
 /// per local hour, never summing the same hour twice.

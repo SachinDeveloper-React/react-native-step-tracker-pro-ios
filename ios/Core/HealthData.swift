@@ -110,6 +110,13 @@ enum HealthSources {
         /// Health under `com.apple.health.<device>`; only this one is
         /// "This iPhone".
         var thisPhone: String? = nil
+        /// A `resetToday()` on this day: an iPhone's own samples count from
+        /// here. They are the count that was started over - left whole, they
+        /// would lead it by everything walked before the reset and be put
+        /// back on top of it. 0 when the day was not reset. Other sources -
+        /// a watch, an app - are not this phone's count and keep their day,
+        /// as on Android.
+        var phoneFloorMs: Int64 = 0
     }
 
     private struct Acc {
@@ -163,8 +170,11 @@ enum HealthSources {
     static func build(_ samples: [HealthSample], _ o: Options, clock: DayClock) -> [StepSource] {
         var accs: [String: Acc] = [:]
         let floor = max(o.dayStartMs, o.countFromMs)
+        func floorOf(_ s: HealthSample) -> Int64 {
+            HealthOrigin.appleKind(s) == .phone ? max(floor, o.phoneFloorMs) : floor
+        }
         for s in samples where s.kind == .steps {
-            guard let (start, end, value) = clipped(s, from: floor, to: o.dayEndMs), value > 0 else { continue }
+            guard let (start, end, value) = clipped(s, from: floorOf(s), to: o.dayEndMs), value > 0 else { continue }
             var acc = accs[s.bundleId] ?? Acc(bundleId: s.bundleId, name: appName(s, thisPhone: o.thisPhone), kind: kind(s),
                                                isPlatform: HealthOrigin.appleKind(s) != nil)
             // A source's kind is its most telling sample's: a wearable stamp wins.
@@ -188,7 +198,7 @@ enum HealthSources {
         if o.distanceRead {
             for s in samples where s.kind == .distance {
                 guard var acc = accs[s.bundleId],
-                      let (_, _, value) = clipped(s, from: floor, to: o.dayEndMs) else { continue }
+                      let (_, _, value) = clipped(s, from: floorOf(s), to: o.dayEndMs) else { continue }
                 acc.distance += value
                 acc.distanceSeen = true
                 accs[s.bundleId] = acc

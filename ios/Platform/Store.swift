@@ -30,8 +30,16 @@ struct EngineState: Codable {
     var lastPedometerAt: Int64 = 0
     /// Spans the package saw the phone plugged in: [start, end], end 0 while open.
     var chargingSpans: [[Int64]] = []
+    /// When a running process last saw the charger still in: the open span
+    /// reaches this far and no further. A process that is suspended or
+    /// killed hears nothing of the charger, so an open span on its own says
+    /// nothing about now.
+    var chargingSeenAt: Int64 = 0
     var lastDate: String?
     var lastTimeZone: String?
+    /// Day -> where it began, kept when the time zone changes under it
+    /// (`DayBounds`). Empty on a phone that never left its zone.
+    var dayStarts: [String: Int64] = [:]
     var reportedFlags: [String: [String]] = [:]
     var lastResolvedSteps: [String: Int] = [:]
     var healthFingerprint: String?
@@ -75,8 +83,10 @@ struct EngineState: Codable {
         lastResolvedSource = v(.lastResolvedSource, nil)
         lastPedometerAt = v(.lastPedometerAt, 0)
         chargingSpans = v(.chargingSpans, [])
+        chargingSeenAt = v(.chargingSeenAt, 0)
         lastDate = v(.lastDate, nil)
         lastTimeZone = v(.lastTimeZone, nil)
+        dayStarts = v(.dayStarts, [:])
         reportedFlags = v(.reportedFlags, [:])
         lastResolvedSteps = v(.lastResolvedSteps, [:])
         healthFingerprint = v(.healthFingerprint, nil)

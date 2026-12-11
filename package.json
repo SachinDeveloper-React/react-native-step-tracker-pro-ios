@@ -51,7 +51,7 @@
   "license": "MIT",
   "author": "Sachin Kumar",
   "peerDependencies": {
-    "react-native": ">=0.77.0",
+    "react-native": ">=0.80.0",
     "react-native-step-tracker-pro": ">=2.11.0"
   },
   "devDependencies": {

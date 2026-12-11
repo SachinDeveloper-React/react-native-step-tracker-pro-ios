@@ -15,7 +15,13 @@ enum Lifecycle {
         }
         on(UIApplication.willEnterForegroundNotification) { $0.onForeground() }
         on(UIApplication.didBecomeActiveNotification) { $0.startLiveIfNeeded() }
-        on(UIApplication.didEnterBackgroundNotification) { $0.motion.stopLive() }
+        on(UIApplication.didEnterBackgroundNotification) { engine in
+            engine.motion.stopLive()
+            // About to be suspended: how far the charger was watched is kept
+            // now, or a process killed while suspended would take it along.
+            engine.watchCharger()
+            engine.saveState()
+        }
         on(UIApplication.significantTimeChangeNotification) { $0.checkDay() }
         on(.NSSystemClockDidChange) { $0.onClockChanged() }
         on(.NSSystemTimeZoneDidChange) { $0.onTimeZoneChanged() }
@@ -64,6 +70,7 @@ extension Engine {
     func checkClockAtBoot() {
         let zone = TimeZone.current.identifier
         if let previous = state.lastTimeZone, previous != zone {
+            keepDayStarts(leaving: previous)
             log(IntegrityEvent.timezoneChanged, .object([("from", .string(previous)), ("to", .string(zone))]))
             state.lastTimeZone = zone
         }
@@ -90,6 +97,7 @@ extension Engine {
     func onTimeZoneChanged() {
         let zone = TimeZone.current.identifier
         if state.lastTimeZone != zone {
+            keepDayStarts(leaving: state.lastTimeZone)
             log(IntegrityEvent.timezoneChanged, .object([("from", .optional(state.lastTimeZone)), ("to", .string(zone))]))
             state.lastTimeZone = zone
             saveState()
@@ -101,13 +109,25 @@ extension Engine {
         scheduleMidnight()
     }
 
+    /// The zone changed, while the app ran or since it last did: the days
+    /// that had begun in the zone being left keep the start they had there.
+    /// Without it the midnights move under days already counted, and the
+    /// hours between the old one and the new are in two days or in none.
+    func keepDayStarts(leaving previous: String?) {
+        guard let previous, let zone = TimeZone(identifier: previous) else { return }
+        let kept = DayBounds.keeping(state.dayStarts, old: DayClock(timeZone: zone), now: nowMs)
+        state.dayStarts = DayBounds.pruned(kept, today: clock.today(), clock: clock)
+    }
+
     func scheduleMidnight() {
         midnightTimer?.cancel()
         let c = clock
         let next = c.endOfDayExclusiveMs(c.today())
         let delay = max(1_000, next - nowMs + 1_000)
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(Int(delay)))
+        // By the wall clock: midnight is a time of day, and a deadline on the
+        // uptime clock stands still while the phone sleeps.
+        timer.schedule(wallDeadline: .now() + .milliseconds(Int(delay)))
         timer.setEventHandler { [weak self] in
             self?.checkDay()
             self?.scheduleMidnight()
@@ -118,6 +138,10 @@ extension Engine {
 
     /// `dayChanged` when the local date moved - midnight, a zone, a clock edit.
     func checkDay() {
+        // The zone's own notification may come after this one - midnight's,
+        // a clock edit's, a live update. The day that closes must not be
+        // counted between the new zone's midnights before its start is kept.
+        if let known = state.lastTimeZone, known != TimeZone.current.identifier { return onTimeZoneChanged() }
         let today = clock.today()
         guard let previous = state.lastDate, previous != today else {
             state.lastDate = today
@@ -127,6 +151,7 @@ extension Engine {
         state.continuity = nil
         sourceCache.removeAll()
         lastFull = nil
+        if !state.dayStarts.isEmpty { state.dayStarts = DayBounds.pruned(state.dayStarts, today: today, clock: clock) }
         // Yesterday's settled hours stay: it is counted again until it settles.
         if today > previous { hourCache.prune(endingBy: hourCacheFloor) }
         // The day that closed: its count as it stands, kept now - the first
@@ -156,21 +181,92 @@ extension Engine {
         recompute(reason: "foreground")
     }
 
+    /// How late the charger may be looked at again and still be taken as
+    /// plugged in all along. A process that was suspended, or is a new one,
+    /// comes back later than this - and what the charger did in between,
+    /// nobody saw.
+    static let chargerWatchMs: Int64 = 180_000
+
+    /// The charger was plugged in or pulled out - or the process has just
+    /// started, or is looking again after a while.
+    ///
+    /// A span covers only time a running process watched. iOS tells a
+    /// suspended app nothing: one left on the charger overnight hears of the
+    /// cable being pulled when it is next opened, hours later, and one that
+    /// was killed never hears. A span closed at that late moment - or never
+    /// closed - tagged every step taken since as taken while charging, a
+    /// strong flag: the walk to work flagged, or under `mode: 'exclude'`
+    /// taken out, and with a span left open by a dead process every day
+    /// after it too. So a span ends where the charger was last seen in.
     func onBatteryChanged(announce: Bool) {
         let level = DeviceInfo.onMain { UIDevice.current.batteryState }
         let plugged = level == .charging || level == .full
-        guard plugged != charging else { return }
-        charging = plugged
+        let was = charging
         let now = nowMs
-        if plugged {
+        let seen = state.chargingSeenAt
+        // This process saw the charger in, and has looked again since, often enough.
+        let watched = was && now >= seen && now - seen <= Engine.chargerWatchMs
+        var openIndex: Int?
+        for i in state.chargingSpans.indices where state.chargingSpans[i].count == 2 && state.chargingSpans[i][1] == 0 {
+            if was && i == state.chargingSpans.count - 1 {
+                openIndex = i
+            } else {
+                // Left open by an earlier process: it ends where that one last saw the charger.
+                let start = state.chargingSpans[i][0]
+                state.chargingSpans[i][1] = i == state.chargingSpans.count - 1 ? max(start, seen) : start
+            }
+        }
+        if let openIndex {
+            if plugged && watched {
+                state.chargingSeenAt = now
+            } else {
+                state.chargingSpans[openIndex][1] = watched ? now : max(state.chargingSpans[openIndex][0], seen)
+                if plugged {
+                    state.chargingSpans.append([now, 0])
+                    state.chargingSeenAt = now
+                }
+            }
+        } else if plugged {
             state.chargingSpans.append([now, 0])
-        } else if let last = state.chargingSpans.indices.last, state.chargingSpans[last].count == 2, state.chargingSpans[last][1] == 0 {
-            state.chargingSpans[last][1] = now
+            state.chargingSeenAt = now
+        }
+        charging = plugged
+        // While plugged in and running, the charger is looked at once a
+        // minute, so the span is whole for as long as this process watches.
+        // A suspended process's timer does not run: it comes back late, and
+        // the span ends where it was last seen.
+        if plugged, chargerTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + .seconds(60), repeating: .seconds(60))
+            timer.setEventHandler { [weak self] in
+                self?.watchCharger()
+                self?.saveState()
+            }
+            timer.resume()
+            chargerTimer = timer
+        } else if !plugged {
+            chargerTimer?.cancel()
+            chargerTimer = nil
         }
         let cutoff = clock.startOfDayMs(clock.minusDays(clock.today(), Engine.pedometerDays + 1))
         state.chargingSpans.removeAll { $0.count == 2 && $0[1] != 0 && $0[1] < cutoff }
         saveState()
-        if announce { log(plugged ? IntegrityEvent.chargingStarted : IntegrityEvent.chargingStopped) }
+        if announce && plugged != was { log(plugged ? IntegrityEvent.chargingStarted : IntegrityEvent.chargingStopped) }
+    }
+
+    /// The charger, looked at again: before every full count and on every
+    /// live update - as often as steps arrive while the app runs. While it
+    /// is looked at in time the open span reaches up to now; after a gap
+    /// the battery is read afresh, and the span ends where it was last seen.
+    func watchCharger() {
+        guard charging else { return }
+        let now = nowMs
+        if now >= state.chargingSeenAt && now - state.chargingSeenAt <= Engine.chargerWatchMs {
+            // Kept with the next save: losing it only shortens the span.
+            state.chargingSeenAt = now
+        } else {
+            onBatteryChanged(announce: true)
+        }
     }
 
     // ---- live updates ----------------------------------------------------------------------------
@@ -190,6 +286,7 @@ extension Engine {
             self?.queue.async {
                 guard let self else { return }
                 self.state.lastPedometerAt = max(self.state.lastPedometerAt, at)
+                self.watchCharger()
                 if self.clock.today() != self.liveDate { self.checkDay() }
                 self.emitSteps()
                 if let last = self.lastFull, self.nowMs - last.at >= 60_000 { _ = self.deviceDay(self.clock.today()) }
@@ -207,6 +304,8 @@ extension Engine {
     /// Recomputes the open days, keeps them, and tells JS what moved: today's
     /// count, a past day Apple Health filled in late, a new winner.
     func recompute(reason: String) {
+        // A zone change not yet heard of: its days' starts are kept first.
+        if let known = state.lastTimeZone, known != TimeZone.current.identifier { onTimeZoneChanged() }
         let c = clock
         let today = c.today()
         state.lastPedometerAt = max(state.lastPedometerAt, nowMs)

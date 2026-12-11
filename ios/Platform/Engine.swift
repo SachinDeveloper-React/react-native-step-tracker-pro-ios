@@ -29,6 +29,10 @@ final class Engine {
     // Caches, in memory only.
     var lastFull: (date: String, at: Int64, record: DayRecord)?
     var sourceCache: [String: (at: Int64, list: [StepSource])] = [:]
+    /// Days whose cached sources are totals alone - a long range of stats.
+    /// They serve that range and are dropped with it: a day read after it
+    /// wants its samples, which carry the hours the watch merge goes by.
+    var totalsOnlySources = Set<String>()
     var grantCache: (at: Int64, value: Grants)?
     var charging = false
     /// What an Apple device's samples said it was, for sources known only by totals.
@@ -40,6 +44,8 @@ final class Engine {
     /// `kern.boottime` at the last look, this run: a clock edit moves it.
     var clockBaselineMs: Int64 = 0
     var midnightTimer: DispatchSourceTimer?
+    /// Runs while the phone is plugged in: see `onBatteryChanged`.
+    var chargerTimer: DispatchSourceTimer?
     var lastStatusFingerprint: String?
 
     struct Grants: Equatable {
@@ -139,22 +145,36 @@ final class Engine {
     /// The stretches of [date] this phone counted: tracking spans, cut by
     /// countFrom and by a `resetToday()`.
     func countingWindows(_ date: String, until: Int64) -> [(Int64, Int64)] {
-        let c = clock
-        var floor = c.startOfDayMs(date)
+        var floor = dayStartMs(date)
         if state.countFromAt > 0 { floor = max(floor, state.countFromAt) }
         if let reset = state.resetAt[date] { floor = max(floor, reset) }
-        return TrackingSpans.windows(state.spans, from: floor, to: min(c.endOfDayExclusiveMs(date), until))
+        return TrackingSpans.windows(state.spans, from: floor, to: min(dayEndMs(date), until))
+    }
+
+    /// Where [date] starts as this phone counts it: its midnight, unless the
+    /// time zone changed under it - then where it began in the zone it began
+    /// in, so that no hour is counted in two days or in none (`DayBounds`).
+    func dayStartMs(_ date: String) -> Int64 {
+        state.dayStarts.isEmpty ? clock.startOfDayMs(date) : DayBounds.start(date, kept: state.dayStarts, clock: clock)
+    }
+
+    /// Where [date] ends as this phone counts it: where the next day starts.
+    func dayEndMs(_ date: String) -> Int64 {
+        state.dayStarts.isEmpty ? clock.endOfDayExclusiveMs(date) : DayBounds.end(date, kept: state.dayStarts, clock: clock)
     }
 
     /// Where today's coverage began, when not at midnight: the first
-    /// `startTracking()` on the install day, a countFrom, a reset.
+    /// `startTracking()` on the install day, a countFrom.
     func coverageStart(_ date: String) -> Int64 {
         let c = clock
         let start = c.startOfDayMs(date)
         var coverage = start
         if state.firstStartAt > 0 && c.key(ms: state.firstStartAt) == date { coverage = max(coverage, state.firstStartAt) }
         if state.countFromAt > 0 && c.key(ms: state.countFromAt) == date { coverage = max(coverage, state.countFromAt) }
-        if let reset = state.resetAt[date] { coverage = max(coverage, reset) }
+        // Not a resetToday(): as on Android, a day started over is covered
+        // from its start. What a source counted before coverage began is
+        // added to this phone's count - and after a reset that put back
+        // everything the reset had just taken out.
         return coverage > start ? coverage : 0
     }
 
@@ -173,7 +193,11 @@ final class Engine {
         let today = c.today()
         if date > today || isGone(date) { return emptyRecord(date) }
         let stored = store.day(date)
-        if let stored, stored.final { return stored }
+        // Final only while the day is over by this clock too. One settled
+        // while the clock ran ahead - set forward a day and back again -
+        // would otherwise be served as it stood for the rest of the day:
+        // today's count frozen until midnight. It is counted again.
+        if let stored, stored.final, DayPolicy.isSettled(computedAt: now, dayEndExclusive: dayEndMs(date)) { return stored }
         let reach = c.startOfDayMs(c.minusDays(today, Engine.pedometerDays - 1))
         let dayStart = c.startOfDayMs(date)
         if dayStart >= reach && motion.pedometerAvailable && motion.authorized {
@@ -206,9 +230,11 @@ final class Engine {
     }
 
     func pedometerDay(_ date: String, previous: DayRecord?) -> DayRecord? {
+        // The charger, looked at again before its spans tag the minutes.
+        watchCharger()
         let c = clock
         let now = nowMs
-        let dayEnd = c.endOfDayExclusiveMs(date)
+        let dayEnd = dayEndMs(date)
         let windows = countingWindows(date, until: now)
         let totals = motion.steps(windows)
         if totals.contains(where: { $0 == nil }) { return nil }
@@ -224,9 +250,16 @@ final class Engine {
         var record = DayRecord(date: date, deviceSteps: count.deviceSteps, gatedSteps: count.gatedSteps, minutes: count.minutes,
                                sensor: "pedometer", computedAt: now,
                                final: DayPolicy.isSettled(computedAt: now, dayEndExclusive: dayEnd))
+        // A settled day was a whole one. A recount that finds fewer steps is
+        // a partial one - the clock set back into that day - and never
+        // replaces it.
+        if let previous, previous.final, record.deviceSteps < previous.deviceSteps { return previous }
         record.sourcesJSON = previous?.sourcesJSON
         evaluate(&record)
-        if !isGone(date) { store.saveDay(record) }
+        // Not a day tracking never ran on and nothing is kept of - one from
+        // before the app was first started: it would be kept as a day of
+        // zero steps, and listed by getHistory() as if it had been counted.
+        if !isGone(date), !(windows.isEmpty && previous == nil) { store.saveDay(record) }
         if date == c.today() { lastFull = (date, now, record) }
         return record
     }
@@ -254,7 +287,7 @@ final class Engine {
             }
         }
         guard !minutes.isEmpty else { return [:] }
-        let from = clock.startOfDayMs(date) - ActivityGate.vehicleMaxMs
+        let from = dayStartMs(date) - ActivityGate.vehicleMaxMs
         guard let acts = motion.activities(from: from, to: until) else { return [:] }
         if date == clock.today() { noteActivity(acts.last(where: { $0.informative })) }
         return ActivityGate.classify(minutes: minutes, activities: acts, untilMs: until, gateEnabled: config.motionGateEnabled)
@@ -269,10 +302,16 @@ final class Engine {
         }
     }
 
+    /// The stretches the package saw the phone plugged in. An open span
+    /// reaches as far as a running process last saw the charger in
+    /// (`watchCharger`), never up to now on its own: left open by a process
+    /// that was killed, or one suspended overnight on the charger, it would
+    /// tag every step since as taken while charging - and `charging` is a
+    /// strong flag.
     func chargingSpans(until: Int64) -> [(Int64, Int64)] {
         state.chargingSpans.compactMap { pair in
             guard pair.count == 2 else { return nil }
-            return (pair[0], pair[1] == 0 ? until : pair[1])
+            return (pair[0], pair[1] == 0 ? min(until, max(pair[0], state.chargingSeenAt)) : pair[1])
         }
     }
 
@@ -282,19 +321,18 @@ final class Engine {
     /// Apple Health returns no data for a refused read, not an error - so a
     /// zero, or a read that failed, leaves the day to be asked again.
     func healthFallbackDay(_ date: String, stored: DayRecord?) -> DayRecord? {
-        let c = clock
         let windows = countingWindows(date, until: nowMs)
         guard !windows.isEmpty else {
             if let stored { return stored }
+            // Nothing to count, and nothing to keep: see pedometerDay().
             var record = emptyRecord(date)
             record.final = true
-            store.saveDay(record)
             return record
         }
         let g = grants()
-        if let limit = g.stepsReadableFrom, limit > c.startOfDayMs(date) { return stored }
+        if let limit = g.stepsReadableFrom, limit > dayStartMs(date) { return stored }
         guard health.available, HealthSource.missingDeclaration == nil, g.steps,
-              case let .success(samples) = health.samples(.steps, from: c.startOfDayMs(date), to: c.endOfDayExclusiveMs(date)) else {
+              case let .success(samples) = health.samples(.steps, from: dayStartMs(date), to: dayEndMs(date)) else {
             return stored
         }
         let count = DayCounting.fromHealthMinutes(HealthSources.iPhoneMinutes(samples, windows: windows, thisPhone: state.thisPhoneBundle))
@@ -457,9 +495,9 @@ final class Engine {
         var options = HealthSources.Options(dayStartMs: start, dayEndMs: c.endOfDayExclusiveMs(date),
                                             coverageStartMs: date == today ? coverageStart(date) : 0,
                                             countFromMs: state.countFromAt, distanceRead: g.distance,
-                                            thisPhone: state.thisPhoneBundle)
+                                            thisPhone: state.thisPhoneBundle, phoneFloorMs: state.resetAt[date] ?? 0)
         var list = stampTrust(HealthSources.build(samples, options, clock: c))
-        if state.thisPhoneBundle == nil, learnThisPhone(list, from: max(start, state.countFromAt), to: end) {
+        if state.thisPhoneBundle == nil, learnThisPhone(list, from: max(start, state.countFromAt, state.resetAt[date] ?? 0), to: end) {
             options.thisPhone = state.thisPhoneBundle
             list = stampTrust(HealthSources.build(samples, options, clock: c))
         }
@@ -578,7 +616,8 @@ final class Engine {
         return StepSnapshot(date: record.date, steps: steps, distance: metrics.distance(steps), calories: metrics.calories(steps),
                             dailyGoal: goal, goalProgress: metrics.goalProgress(steps, goal: goal),
                             goalReached: goal > 0 && steps >= goal, state: state.trackingState, source: sensorName,
-                            timestamp: state.lastPedometerAt, recoveredSteps: 0, suspectSteps: suspect(record),
+                            // Never 0: before the pedometer's first word it is now, as on Android.
+                            timestamp: state.lastPedometerAt > 0 ? state.lastPedometerAt : nowMs, recoveredSteps: 0, suspectSteps: suspect(record),
                             gatedSteps: record.gatedSteps)
     }
 

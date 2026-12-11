@@ -77,13 +77,21 @@ final class HealthSource {
         return outcome
     }
 
+    /// A quantity as a number that is safe to count with: never NaN or
+    /// infinite, never negative, never beyond what an `Int` holds. Any app
+    /// can write any figure to Apple Health, and converting an absurd one to
+    /// an integer traps: one bad sample would crash every read of its day.
+    static func sane(_ value: Double, cap: Double = 1e12) -> Double {
+        value.isFinite ? min(max(value, 0), cap) : 0
+    }
+
     static func plain(_ s: HKQuantitySample, _ kind: HealthSample.Kind) -> HealthSample {
         let revision = s.sourceRevision
         let meta = s.metadata ?? [:]
         let syncVersion = (meta[HKMetadataKeySyncVersion] as? NSNumber)?.intValue
         return HealthSample(
             uuid: s.uuid.uuidString, kind: kind, startMs: DayClock.ms(s.startDate), endMs: DayClock.ms(s.endDate),
-            value: s.quantity.doubleValue(for: kind == .steps ? .count() : .meter()),
+            value: sane(s.quantity.doubleValue(for: kind == .steps ? .count() : .meter()), cap: 1e9),
             bundleId: revision.source.bundleIdentifier, sourceName: revision.source.name,
             productType: revision.productType, hasDevice: s.device != nil, deviceName: s.device?.name,
             deviceManufacturer: s.device?.manufacturer, deviceModel: s.device?.model,
@@ -118,7 +126,7 @@ final class HealthSource {
             } else {
                 var out: [String: Double] = [:]
                 collection?.enumerateStatistics(from: DayClock.date(from), to: DayClock.date(to)) { stats, _ in
-                    let value = stats.sumQuantity()?.doubleValue(for: kind == .steps ? .count() : .meter()) ?? 0
+                    let value = HealthSource.sane(stats.sumQuantity()?.doubleValue(for: kind == .steps ? .count() : .meter()) ?? 0)
                     out[clock.key(stats.startDate), default: 0] += value
                 }
                 outcome = .success(out)
@@ -146,7 +154,7 @@ final class HealthSource {
             } else {
                 let unit: HKUnit = kind == .steps ? .count() : .meter()
                 outcome = .success((stats?.sources ?? []).map { source in
-                    (source.bundleIdentifier, source.name, stats?.sumQuantity(for: source)?.doubleValue(for: unit) ?? 0)
+                    (source.bundleIdentifier, source.name, HealthSource.sane(stats?.sumQuantity(for: source)?.doubleValue(for: unit) ?? 0))
                 })
             }
             sem.signal()
@@ -176,7 +184,7 @@ final class HealthSource {
                 let unit: HKUnit = kind == .steps ? .count() : .meter()
                 var out: [String: [(String, String, Double)]] = [:]
                 collection?.enumerateStatistics(from: DayClock.date(from), to: DayClock.date(to)) { stats, _ in
-                    let rows = (stats.sources ?? []).map { ($0.bundleIdentifier, $0.name, stats.sumQuantity(for: $0)?.doubleValue(for: unit) ?? 0) }
+                    let rows = (stats.sources ?? []).map { ($0.bundleIdentifier, $0.name, HealthSource.sane(stats.sumQuantity(for: $0)?.doubleValue(for: unit) ?? 0)) }
                     out[clock.key(stats.startDate), default: []] += rows
                 }
                 outcome = .success(out)

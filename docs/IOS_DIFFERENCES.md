@@ -14,11 +14,12 @@ produce a value, it returns a neutral one rather than inventing data.
 | Steps while paused or stopped | Not counted | Not counted: the spans are kept and cut out of the pedometer's history | Same contract, done after the fact. |
 | Install day | Coverage starts at the first reading | Coverage starts at the first `startTracking()`; nothing before it counts | The pedometer has a week of history; counting it would credit steps from before the app was used. |
 | `setCountFrom(at)` with `at` earlier today | Today starts over at the call (it cannot tell which counted steps came before `at`); `count_from` logs `restartedToday: true` | Counts exactly from `at`; today is never restarted; `restartedToday: false` | The pedometer timestamps every step. |
-| `resetToday()` | Zeroes today's counter | Today counts from the call on | Same result; the pedometer's own total cannot be zeroed, so the reset is a floor. |
+| `resetToday()` | Zeroes today's counter | Today counts from the call on - this iPhone's own samples in Apple Health too (they are the same count; left whole, `auto` put the steps from before the reset back on top). A watch or an app keeps its day, as on Android, and `coverageStartAt` stays `0`, as on Android | Same result; the pedometer's own total cannot be zeroed, so the reset is a floor. |
+| A change of time zone | Each step is filed under the date it was taken on | Days are read back from the pedometer by instant, so a day that had begun keeps the start it had in the zone it began in, and ends where the next one starts: flying east counts no hour in two days, flying west leaves none out. A date gone back to (west across midnight) stays as it closed; what is walked then shows on the next date. Apple Health's sources are read by the calendar day, as Android reads Health Connect | Counted midnight to midnight in the new zone, the hours between the old midnight and the new one were in two days or in none. |
 | `clearHistory()` | Deletes every stored day | Deletes every stored day before today, and no day before today is computed again | Otherwise the pedometer's week of history would bring cleared days back. |
 | Minutes (`StepMinute`) | Live sensor deltas placed on minutes | CMPedometer queried per hour, then per minute for hours with steps, fitted to the day's single query by largest remainder. **Each minute is an average**: the iPhone stores steps in records of 6-10 minutes ([RESEARCH.md](RESEARCH.md) §1) | So `sum(minutes) == deviceSteps - gatedSteps` holds by construction. A server computing active minutes should know they are averages over up to ten minutes. |
 | `untimedSteps` | Lumps whose timing is unknown | `0`, except an hour the pedometer counts steps in but cannot place in any minute (parked at its first minute), and a minute of more than 500 steps - a lump nothing walks in a minute | The cases where timing is truly unknown. |
-| When a day stops changing | When it closes | Two hours after midnight: the record that ends a day can land minutes late | A day closed at once lost its last walk. |
+| When a day stops changing | When it closes | Two hours after midnight: the record that ends a day can land minutes late. A day settled while the clock ran ahead (set forward and back) is counted again rather than served frozen, and a recount never lowers a settled day | A day closed at once lost its last walk. |
 | Days older than 7 | Stored | Kept as computed once settled. A day not settled before it left the pedometer's week (last computed while still open, or never) is rebuilt from this iPhone's own samples in Apple Health (bundle `com.apple.health.*`, product type `iPhone*`, not user-entered) when they hold more steps than were counted - all tags `0`, with an integrity event `sensor_changed` `{ from: 'pedometer', to: 'healthkit' }`. A zero or a failed read never settles a day: Apple Health returns no data for a refused read, so the day is asked again later | CMPedometer and CMMotionActivity keep 7 days. |
 | `sensor` / `source` | `step_counter`, `step_detector`, `accelerometer` | `step_counter` (`none` without a pedometer, e.g. the simulator) | |
 | Live `stepsChanged` | Every sensor event | Live pedometer updates while the app is in the foreground and tracking; after every background recomputation | iOS gives no live updates in the background. |
@@ -50,7 +51,7 @@ which is already implemented for days past the pedometer's week.
 | `motionGate.verdict` | The accelerometer's verdict during a ride | Always `'unknown'`: iOS gives no background accelerometer |
 | `motionGate.holding` | A ride is being held now | The latest activity is a vehicle at medium or high confidence and the gate is on |
 | `activityRecognition.status` | Play Services registration | `'not_requested'` (neither the gate nor the tags want it), `'unavailable'` (no motion coprocessor), `'no_permission'` (Motion & Fitness not allowed), `'registered'`; never `'pending'` or `'failed'`. `error` is always null |
-| `chargingSteps` | Steps counted while plugged in | Steps in minutes that overlap a span the package itself saw the phone plugged in (UIDevice battery notifications while the process was alive); otherwise `0` |
+| `chargingSteps` | Steps counted while plugged in | Steps in minutes that overlap a span the package itself saw the phone plugged in, while its process ran: a span ends where the charger was last seen in (looked at again with every count and live update, at most three minutes apart). iOS tells a suspended or killed app nothing about the charger, so time nobody watched is never tagged; otherwise `0` |
 
 `VehicleGateTest.kt`'s accelerometer scenarios have no iOS equivalent; its
 activity-driven scenarios are ported as minute-level tests in
@@ -221,7 +222,8 @@ SHA-256 of the SubjectPublicKeyInfo.
 | `getInstalledCompanionApps` | `[]`: iOS cannot list installed apps |
 | `getMotionWindows` | `[]`; `motionSampling` is stored and ignored; `motionWindow` never fires |
 | `syncNow`, `getSyncStatus`, `getPendingSyncCount` | Remote sync is not in this version: `[]`, `{ remote: { configured: false, ... } }`, `0`. `remoteSyncHeaders` are kept in the Keychain, never used |
-| `getHistory` | `synced` and `syncedRemote` always false |
+| `getHistory` | `synced` and `syncedRemote` always false. A day before tracking was first started is not listed |
+| `pruneHistory(n)` | As Android: `n` below 1 (or NaN) is 1; a huge `n` keeps everything |
 
 ## Events
 

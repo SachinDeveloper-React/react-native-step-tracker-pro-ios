@@ -167,10 +167,12 @@ extension Engine {
         guard DeviceInfo.hasInfoKey("NSMotionUsageDescription") else {
             throw BridgeError(code: "E_PERMISSION_DENIED", message: "NSMotionUsageDescription is missing from the app's Info.plist; the pedometer cannot be used without it.")
         }
+        // The sensor first: without a pedometer Motion & Fitness is never
+        // asked for, so "allow it" would be an error nobody can act on.
+        guard motion.pedometerAvailable else { throw BridgeError(code: "E_NO_SENSOR", message: "No step counter on this device") }
         guard motion.authorized else {
             throw BridgeError(code: "E_PERMISSION_DENIED", message: "Motion & Fitness must be allowed before tracking can start")
         }
-        guard motion.pedometerAvailable else { throw BridgeError(code: "E_NO_SENSOR", message: "No step counter on this device") }
         if state.trackingState != .running {
             let now = nowMs
             if state.trackingState == .paused || state.trackingState == .stopped || state.trackingState == .idle {
@@ -310,6 +312,12 @@ extension Engine {
             totals.suspectSteps = suspect(record)
             return totals
         }
+        // A range past 35 days was read as totals by source. Left in the
+        // cache they would answer for these days for up to ten minutes -
+        // weekly stats asked next, a day opened - with no hours to merge a
+        // watch by, and a lower number than the same day showed before.
+        for date in totalsOnlySources { sourceCache.removeValue(forKey: date) }
+        totalsOnlySources.removeAll()
         var result = RangeStats.of(start: start, end: end, days: days, goal: goal, today: today, clock: c)
         result.healthConnect = read
         return result
@@ -339,7 +347,7 @@ extension Engine {
                 let options = HealthSources.Options(dayStartMs: c.startOfDayMs(date), dayEndMs: c.endOfDayExclusiveMs(date),
                                                     coverageStartMs: date == today ? coverageStart(date) : 0,
                                                     countFromMs: state.countFromAt, distanceRead: g.distance,
-                                                    thisPhone: state.thisPhoneBundle)
+                                                    thisPhone: state.thisPhoneBundle, phoneFloorMs: state.resetAt[date] ?? 0)
                 sourceCache[date] = (nowMs, stampTrust(HealthSources.build(samples, options, clock: c)))
             }
             return HealthRead.read
@@ -351,10 +359,15 @@ extension Engine {
                 for (date, rows) in d { distance[date] = Dictionary(rows.map { ($0.0, $0.2) }, uniquingKeysWith: +) }
             }
             for date in dates {
+                // A day started over is left to its samples (`sources`),
+                // which start an iPhone's own over with it: its total here is
+                // the whole day's, and would be put back on top of the count.
+                if state.resetAt[date] != nil { continue }
                 let rows = byDay[date] ?? []
                 sourceCache[date] = (nowMs, stampTrust(rows.filter { $0.2 >= 0.5 }.map { id, name, steps in
                     aggregateSource(id, name, steps, distance[date]?[id] ?? 0, distanceRead: g.distance)
                 }))
+                totalsOnlySources.insert(date)
             }
             return HealthRead.read
         case let .failure(e):
@@ -392,7 +405,9 @@ extension Engine {
         var records: [JSON] = []
         for date in c.range(start, end) where date <= today && !isGone(date) {
             let record = date == today ? deviceDay(date, quick: true) : (store.day(date) ?? deviceDay(date))
-            guard record.deviceSteps > 0 || store.day(date) != nil else { continue }
+            // A day with steps, or one tracking ran on and that is kept - not
+            // a day before the app was first started, which was never counted.
+            guard record.deviceSteps > 0 || (store.day(date) != nil && !countingWindows(date, until: nowMs).isEmpty) else { continue }
             let s = suspect(record)
             let day = record.gatedSteps > 0 ? adjusted(rawTotals(record), suspect: s, excluded: 0) : {
                 var d = rawTotals(record)
@@ -476,7 +491,10 @@ extension Engine {
     }
 
     func pruneHistory(_ days: Double) -> Int {
-        let keep = clock.minusDays(clock.today(), max(1, days.isFinite ? Int(days) : 1))
+        // As Kotlin's toInt() and coerceAtLeast(1): NaN is 1, and a figure
+        // too large for an Int - which Swift traps on - keeps everything.
+        let kept = days.isNaN ? 1 : Int(min(max(days, 1), 100_000))
+        let keep = clock.minusDays(clock.today(), kept)
         var removed = 0
         for date in store.storedDates() where date < keep {
             if store.deleteDay(date) { removed += 1 }
@@ -791,7 +809,8 @@ extension Engine {
                 let options = HealthSources.Options(dayStartMs: from, dayEndMs: c.endOfDayExclusiveMs(end),
                                                     coverageStartMs: start == today && end == today ? coverageStart(today) : 0,
                                                     countFromMs: state.countFromAt, distanceRead: grants().distance,
-                                                    thisPhone: state.thisPhoneBundle)
+                                                    thisPhone: state.thisPhoneBundle,
+                                                    phoneFloorMs: start == end ? (state.resetAt[start] ?? 0) : 0)
                 list = stampTrust(HealthSources.build(samples, options, clock: c))
             }
         } else {
